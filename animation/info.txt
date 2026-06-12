@@ -1,0 +1,12 @@
+All the animation related files will be kept here.
+
+keep different files for each function.
+-1.show the states of body, arms, or hands as skeleton in 3D space based on what state of them are selected.
+-2.show the motion of selected signs [use suitable nterpolation, not only just linear]
+-3.use body parts/skins model to animate a given sign[projection will be done in xy plane]
+-4.program file to make use of audio to sign language by providing a microphone to the user.
+-5.program file to create window for our actual pipeline. system audio to raw text to sign language animation
+
+Phase 1:
+show 3 orthogonal axes from any arbritrary angle and label them
+then, make the observer movable but always faces the origin

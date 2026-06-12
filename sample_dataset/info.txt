@@ -1,0 +1,18 @@
+This is a sample dataset folder that is being uploaded to github.
+
+The actual dataset folder has the following structure
+dataset/
+├── joints_dataset/
+│ ├── early/ # Raw joints annotations
+│ └── final/ # Cleaned joints annotations
+└── signs_dataset/
+  ├── early_images/ # Raw sign images
+  ├── early_vectorized/ # Extracted vectors (e.g., pose, hand)
+  └── final/ # Cleaned sign data
+
+Create a dataset folder in this format after cloning the repo.
+
+The actual dataset is not pushed into github.
+All the dataset related work will be done locally and uploaded in google drive.
+The links for the dataset will be provided in this folder by the person working on that part of the dataset.
+A few samples from his dataset should also be uploaded here.
