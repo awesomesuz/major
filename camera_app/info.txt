@@ -1,7 +1,0 @@
-Phase 1:
-A window with 15 fps refresh rate.
-It should capture the image through camera, Draw something over it and show the edited image.
-There should be clear space to write code for drawing. [Actual Drawing will be done using our trained model in the next phase]
-DONT change the aspect ratio of the image.
-The window should be resizable.
-for fps management, measure time at starting and ending of the loop, and pass the control to the OS for the remaining time.
