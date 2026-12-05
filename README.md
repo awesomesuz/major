@@ -14,8 +14,7 @@ major/
 ├── dictionary/
 ├── speech_annotator/
 ├── annotation_editor/
-├── sign_grouping/
-├── missing_signs/
+├── landmarks_extractor/
 ├── blender_animation/
 ├── models/
 └── documentation/
@@ -25,13 +24,34 @@ major/
 1. **dictionary/** – Extract the NSL dictionary from books. Each sign has one primary word, and its synonyms are stored under it as secondary words.
 2. **speech_annotator/** – Run a speech-to-text model on NSL videos to label each spoken word with its start and end time.
 3. **annotation_editor/** – Fix wrong timings, correct misheard words, and remove unnecessary words.
-4. **sign_grouping/** – Group similar signs from the labeled data, add new words to the dictionary, and extract landmarks for each word.
-5. **missing_signs/** – Find signs missing from the dictionary, shoot them with the Deaf association, and extract their landmarks.
-6. **blender_animation/** – Blender scripts to render animation from landmarks.
-7. **models/** – Train models on our cleaned data: Audio → Text, and Audio → Sign Gloss directly (so we don't need two models).
+4. **landmarks_extractor/** – Extract the landmarks of each sign from the labeled NSL videos and from our own recordings.
+5. **blender_animation/** – Blender scripts to render animation from landmarks.
+6. **models/** – Train models on our cleaned data: Audio → Text, and Audio → Sign Gloss directly (so we don't need two models).
 
-## Dataset
-The dataset (videos, audio, landmarks, trained models) is not stored in GitHub. It will be shared through Google Drive.
+## Shared Database
+The images, videos and extracted data are not stored in GitHub. They will be shared through Google Drive.
+```
+major/
+└── dictionary/
+    ├── collections/          # Photographed dictionary pages, one folder per category
+    ├── extracted_data/       # One JSON per category, made by extractor.py
+    └── final_dictionary/     # Final lists of all the signs, including external sources
+```
 
 ## Installation (Python 3.12)
-Requirements will be added as each part is developed.
+Libraries shared by most parts of the project:
+```
+pip install -r requirements.txt
+```
+Each folder has its own `requirements.txt` that installs the shared libraries plus the ones only that folder needs, for example:
+```
+pip install -r dictionary/requirements.txt
+```
+The dictionary extractor also needs the [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) program with Nepali language data, installed separately.
+
+## Dictionary
+1. Put the photographed pages of each category in its own folder inside `dictionary/collections/`.
+2. Run `python dictionary/extractor.py`: it reads each folder's pages, shows the result for review, and saves one JSON per category in `dictionary/extracted_data/`.
+3. Run `python dictionary/merger.py`: it adds new signs from `extracted_data/` to `dictionary/final_dictionary/`, skipping signs that are already there.
+
+`final_dictionary/` contains the final lists of all the signs. All external sources shall add content to `uncategorized_signs.json` of `final_dictionary/`, which will be categorized manually.

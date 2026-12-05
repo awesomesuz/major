@@ -1,2 +1,5 @@
 .vscode/
-dataset/
+dictionary/collections/
+dictionary/extracted_data/
+dictionary/final_dictionary/
+__pycache__/

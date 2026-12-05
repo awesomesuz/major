@@ -1,0 +1,3 @@
+-r ../requirements.txt
+pytesseract
+# Also needs the Tesseract OCR program (with Nepali language data) installed separately.
