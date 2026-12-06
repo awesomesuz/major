@@ -3,3 +3,10 @@ dictionary/collections/
 dictionary/extracted_data/
 dictionary/final_dictionary/
 __pycache__/
+annotation_editor/settings.json
+annotation_editor/nsl_videos_annotations/
+annotation_editor/nsl_videos_from_internet/
+annotation_editor/speech_annotator/whisper_models/
+annotation_editor/speech_annotator/run_log.txt
+annotation_editor/speech_annotator/run_err.txt
+annotation_editor/review_app_error.txt

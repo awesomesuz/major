@@ -12,7 +12,6 @@
 ```
 major/
 ├── dictionary/
-├── speech_annotator/
 ├── annotation_editor/
 ├── landmarks_extractor/
 ├── blender_animation/
@@ -22,20 +21,22 @@ major/
 
 ### What each folder does
 1. **dictionary/** – Extract the NSL dictionary from books. Each sign has one primary word, and its synonyms are stored under it as secondary words.
-2. **speech_annotator/** – Run a speech-to-text model on NSL videos to label each spoken word with its start and end time.
-3. **annotation_editor/** – Fix wrong timings, correct misheard words, and remove unnecessary words.
-4. **landmarks_extractor/** – Extract the landmarks of each sign from the labeled NSL videos and from our own recordings.
-5. **blender_animation/** – Blender scripts to render animation from landmarks.
-6. **models/** – Train models on our cleaned data: Audio → Text, and Audio → Sign Gloss directly (so we don't need two models).
+2. **annotation_editor/** – Label each spoken word in the NSL videos with its start and end time using a speech-to-text model, then fix wrong timings, correct misheard words and remove unnecessary words. See [annotation_editor/README.md](annotation_editor/README.md).
+3. **landmarks_extractor/** – Extract the landmarks of each sign from the labeled NSL videos and from our own recordings.
+4. **blender_animation/** – Blender scripts to render animation from landmarks.
+5. **models/** – Train models on our cleaned data: Audio → Text, and Audio → Sign Gloss directly (so we don't need two models).
 
 ## Shared Database
 The images, videos and extracted data are not stored in GitHub. They will be shared through Google Drive.
 ```
 major/
-└── dictionary/
-    ├── collections/          # Photographed dictionary pages, one folder per category
-    ├── extracted_data/       # One JSON per category, made by extractor.py
-    └── final_dictionary/     # Final lists of all the signs, including external sources
+├── dictionary/
+│   ├── collections/              # Photographed dictionary pages, one folder per category
+│   ├── extracted_data/           # One JSON per category, made by extractor.py
+│   └── final_dictionary/         # Final lists of all the signs, including external sources
+└── annotation_editor/
+    ├── nsl_videos_from_internet/ # NSL videos from Bloom Library and YouTube
+    └── nsl_videos_annotations/   # Word timings of each video, made by speech_annotator and the review app
 ```
 
 ## Installation (Python 3.12)
