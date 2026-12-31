@@ -10,3 +10,7 @@ annotation_editor/speech_annotator/whisper_models/
 annotation_editor/speech_annotator/run_log.txt
 annotation_editor/speech_annotator/run_err.txt
 annotation_editor/review_app_error.txt
+sign_extraction/video_to_json/test_outputs/
+sign_extraction/extracted_data/
+sign_extraction/viewers/test_sign.json
+sign_extraction/viewers/test_sign.mp4
