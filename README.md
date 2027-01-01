@@ -3,7 +3,7 @@
 > **Note:** The approach has been updated.
 
 ## Product Pipeline
-1. **Speech → Text** (e.g., Whisper, fine-tuned on our own cleaned NSL video data)
+1. **Speech → Text** (SraVaani Nepali-English model, later fine-tuned on our own cleaned NSL video data)
 2. **Text → Sign Gloss** (using our NSL dictionary; later, a direct Audio → Gloss model will replace steps 1 and 2)
 3. **Gloss → Landmarks** (landmarks extracted for each sign from NSL videos and our own recordings)
 4. **Landmarks → 3D Animation** (rendered in Blender)
@@ -21,7 +21,7 @@ major/
 
 ### What each folder does
 1. **dictionary/** – Extract the NSL dictionary from books. Each sign has one primary word, and its synonyms are stored under it as secondary words.
-2. **annotation_editor/** – Label each spoken word in the NSL videos with its start and end time using a speech-to-text model, then fix wrong timings, correct misheard words and remove unnecessary words. See [annotation_editor/README.md](annotation_editor/README.md).
+2. **annotation_editor/** – Label the signs in the NSL videos with their start and end time, in three steps that are each kept: the original transcription from a speech-to-text model, the modified (corrected) transcription, and the final annotated signs. See [annotation_editor/README.md](annotation_editor/README.md).
 3. **sign_extraction/** – Extract the landmarks of each sign from the labeled NSL videos and from our own recordings.
 4. **blender_animation/** – Blender scripts to render animation from landmarks.
 5. **models/** – Train models on our cleaned data: Audio → Text, and Audio → Sign Gloss directly (so we don't need two models).
@@ -36,12 +36,14 @@ major/
 │   └── final_dictionary/         # Final lists of all the signs, including external sources
 ├── annotation_editor/
 │   ├── nsl_videos_from_internet/ # NSL videos from Bloom Library and YouTube
-│   └── nsl_videos_annotations/   # Word timings of each video, made by speech_annotator and the review app
+│   └── nsl_videos_annotations/   # One JSON per video: original transcription, modified transcription, final annotated signs
 └── sign_extraction/
     └── extracted_data/           # Landmark JSON of each sign, with its recorded video
 ```
 
-## Installation (Python 3.12)
+## Installation (Python 3.12.x)
+Use Python 3.12.x, for example [3.12.10](https://www.python.org/downloads/release/python-31210/). Newer versions such as 3.13 do not work.
+
 Libraries shared by most parts of the project:
 ```
 pip install -r requirements.txt
@@ -56,6 +58,13 @@ The dictionary extractor also needs the [Tesseract OCR](https://github.com/tesse
 1. Put the photographed pages of each category in its own folder inside `dictionary/collections/`.
 2. Run `python dictionary/extractor.py`: it reads each folder's pages, shows the result for review, and saves one JSON per category in `dictionary/extracted_data/`.
 3. Run `python dictionary/merger.py`: it adds new signs from `extracted_data/` to `dictionary/final_dictionary/`, skipping signs that are already there.
+4. Run `python dictionary/modify_dictionary.py` to complete the final dictionary:
+   - **Assign sign tags:** gives every sign without a tag its own unique one (`sign_id`, like `NSL-0001`). Only one person should do this, so that two signs never get the same tag.
+   - **Write meanings:** the English and Nepali meaning of each sign. **Edit words** corrects its words, and **Same sign as** links it to another sign made with the same hand movement (`same_sign_as`).
+   - **Move signs:** from one category to another, or to a new category.
+   - **Add a sign:** for signs that are not in the dictionary yet.
+
+   The merger does not add a sign again after it was moved or corrected here.
 
 `final_dictionary/` contains the final lists of all the signs. All external sources shall add content to `uncategorized_signs.json` of `final_dictionary/`, which will be categorized manually.
 

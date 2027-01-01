@@ -1,33 +1,36 @@
 """
 review_app.py
 =============
-PyQt5 review/approval tool for the automatic Nepali transcriptions made by
-audio_to_text.py.
+PyQt5 review tool for the automatic Nepali transcriptions made by audio_to_text.py.
 
     python review_app.py
 
-* Opens nsl_videos_annotations/main.json and shows the review queue:
-      audio_annotated  -  approved
-  (videos the speech-to-text step finished, that no human has approved yet).
-* Pick a video: the ASR sentence is shown on top (read-only, exactly what the
-  speech model heard), the video below it, and a horizontally scrollable
-  timeline with two tracks under that:
-      Track 1 = words from the speech model
+The annotations have three levels, each in its own folder inside
+nsl_videos_annotations/, with one JSON per video:
+    1_original_transcription   what the speech model heard (only read here)
+    2_modified_transcription   the corrected transcription
+    3_final_annotated_signs    only the signed words, timed to the signing
+
+* The first screen asks what to review:
+      Transcription Editor   starts from a copy of level 1, saves to level 2
+      Sign Editor            starts from a copy of level 2, saves to level 3
+  A video is locked in the Sign Editor until its transcription is done.
+* The list always shows every video with its status. Finished videos can be
+  opened again. "Save for later" keeps a video in progress, "Done" finishes it.
+* In the editor the text of the level below is shown on top (read-only), the
+  video under it, and then a horizontally scrollable timeline with two tracks:
+      Track 1 = words from the level below
       Track 2 = words you add
 * Timeline:  drag a word to move it (also between tracks), drag its left/right
   edge to change start/end, double-click to rename, click the ruler to seek.
   Mouse wheel scrolls left/right, Ctrl+wheel zooms.
   Keys: Space = play/pause, Delete = delete selected word.
-* Save && Next / Save && Exit write the corrected words into the video's
-  "review" block (status "approved") and add the video to main.json "approved".
-  The original ASR words/sentence are never modified.
 
-All writes are atomic and go through the same lock as audio_to_text.py, so the
-app can be used while the transcription is still running.
+All writes are atomic. The app never writes level 1 and audio_to_text.py writes
+nothing else, so the app can be used while the transcription is still running.
 """
 from __future__ import annotations
 
-import copy
 import gc
 import getpass
 import os
@@ -38,13 +41,14 @@ import sys
 os.environ.setdefault("QT_MULTIMEDIA_PREFERRED_PLUGINS", "windowsmediafoundation")
 
 from PyQt5.QtCore import QPoint, QRectF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPen
+from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPen
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtMultimediaWidgets import QVideoWidget
 from PyQt5.QtWidgets import (
-    QApplication, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
-    QScrollArea, QShortcut, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea,
+    QShortcut, QSizePolicy, QStackedWidget, QTextEdit, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 # audio_to_text.py (paths, JSON helpers) lives in ./speech_annotator
@@ -52,7 +56,47 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "spe
 import audio_to_text as core  # noqa: E402
 
 APP_TITLE = "NSL Annotation Review"
-TRACK_NAMES = ["Speech model", "Added"]
+SCHEMA_VERSION = 1
+
+TRANSCRIPTION, SIGNS = "transcription", "signs"
+MODES = {
+    TRANSCRIPTION: {
+        "title": "Transcription Editor",
+        "about": "Correct what the speech model heard: fix the words and the time each one is spoken.",
+        "folder": core.MODIFIED_DIR,
+        "source_name": "Original transcription",
+        "result_name": "Modified transcription",
+        "tracks": ("Speech model", "Added"),
+        "color": "#3b6fd8",
+    },
+    SIGNS: {
+        "title": "Sign Editor",
+        "about": "Keep only the words that are signed, and move each one to where it is signed.",
+        "folder": core.SIGNS_DIR,
+        "source_name": "Modified transcription",
+        "result_name": "Final signs",
+        "tracks": ("From the text", "Added"),
+        "color": "#2f9e6e",
+    },
+}
+
+NOT_STARTED, IN_PROGRESS, CHECK_AGAIN, DONE = "Not started", "In progress", "Text changed, check again", "Done"
+LOCKED, NOT_TRANSCRIBED, UNREADABLE = "Locked", "Not transcribed", "Can't be read"
+TO_DO = (NOT_STARTED, IN_PROGRESS, CHECK_AGAIN)
+STATUS_LOOK = {  # icon, colour
+    NOT_STARTED: ("○", "#e8eaed"),
+    IN_PROGRESS: ("●", "#f0b429"),
+    CHECK_AGAIN: ("!", "#ff8a50"),
+    DONE: ("✔", "#5fcf97"),
+    LOCKED: ("🔒", "#6f747a"),
+    NOT_TRANSCRIBED: ("–", "#6f747a"),
+    UNREADABLE: ("✕", "#ff6b6b"),
+}
+STATUS_HINT = {
+    LOCKED: "🔒 Review the transcription of this video first (Transcription Editor).",
+    NOT_TRANSCRIBED: "This video has not been transcribed yet.",
+    UNREADABLE: "The saved file of this video is damaged and can't be read.",
+}
 MIN_WORD_LEN = 0.05  # seconds
 
 
@@ -66,39 +110,118 @@ def fmt_time(sec: float, decimals: int = 2) -> str:
     return f"{int(m):02d}:{s:0{width}.{decimals}f}"
 
 
-def pending_video_ids() -> list[str]:
-    """audio_annotated - approved, in the order they were annotated."""
-    main = core.load_main()
-    approved = set(main.get("approved", []))
-    return [v for v in main.get("audio_annotated", []) if v not in approved]
+def plain_words(words: list[dict]) -> list[tuple]:
+    return [(w["word"], w["start"], w["end"]) for w in words]
 
 
-def load_entry(video_id: str) -> tuple[dict | None, object]:
-    ann_path = core.annotation_file_for(core.VIDEOS_DIR / video_id)
-    data = core.load_json(ann_path, None) or {}
-    for e in data.get("videos", []):
-        if e.get("video_id") == video_id:
-            return e, ann_path
-    return None, ann_path
+class Library:
+    """The videos, and their JSON in each level folder. The status of a video is
+    worked out from these files, there is no separate progress list."""
 
+    def __init__(self):
+        self.names: dict[str, str] = {}  # video_id -> path of its JSON inside a level folder
+        self._cache = {}
 
-def words_for_editing(entry: dict) -> list[dict]:
-    """Previously saved corrections if there are any, else the ASR words."""
-    review = entry.get("review") or {}
-    if review.get("corrected_words"):
-        return [dict(w) for w in review["corrected_words"]]
-    return [
-        {
-            "word": w["word"],
-            "start": float(w["start"]),
-            "end": float(w["end"]),
-            "track": 0,
-            "source": "asr",
-            "asr_index": w["index"],
-            "low_confidence": bool(w.get("low_confidence")),
+    def refresh(self):
+        self.names = core.json_names(core.find_videos())
+
+    def path(self, folder: str, vid: str):
+        return core.ANNOTATIONS_DIR / folder / self.names[vid]
+
+    def read(self, folder: str, vid: str) -> dict | None:
+        """The video's JSON in that level folder, or None if there is none yet."""
+        path = self.path(folder, vid)
+        try:
+            st = os.stat(core.long_path(path))
+        except FileNotFoundError:
+            return None
+        key = (st.st_mtime_ns, st.st_size)
+        cached = self._cache.get(path)
+        if cached and cached[0] == key:
+            return cached[1]
+        data = core.load_json(path, None)
+        if not (isinstance(data, dict) and isinstance(data.get("words"), list)):
+            raise ValueError(f"This file is damaged and can't be read:\n{path}")
+        self._cache[path] = (key, data)
+        return data
+
+    def status(self, mode: str, vid: str) -> str:
+        try:
+            modified = self.read(core.MODIFIED_DIR, vid)
+            if mode == TRANSCRIPTION:
+                if modified is not None:
+                    return DONE if modified.get("status") == "done" else IN_PROGRESS
+                has_original = core.file_exists(self.path(core.ORIGINAL_DIR, vid))
+                return NOT_STARTED if has_original else NOT_TRANSCRIBED
+            if modified is None or modified.get("status") != "done":
+                return LOCKED
+            signs = self.read(core.SIGNS_DIR, vid)
+            if signs is None:
+                return NOT_STARTED
+            if signs.get("status") != "done":
+                return IN_PROGRESS
+            same_text = signs.get("transcription_changed_at") == modified.get("changed_at")
+            return DONE if same_text else CHECK_AGAIN
+        except (OSError, ValueError):
+            return UNREADABLE
+
+    def statuses(self, mode: str) -> dict[str, str]:
+        return {vid: self.status(mode, vid) for vid in self.names}
+
+    def open(self, mode: str, vid: str) -> dict:
+        """What the editor starts from: the file saved earlier in this mode, or else a
+        copy of the level below. Nothing is written until the user saves."""
+        below = core.ORIGINAL_DIR if mode == TRANSCRIPTION else core.MODIFIED_DIR
+        source = self.read(below, vid) or {}
+        saved = self.read(MODES[mode]["folder"], vid)
+        if saved is not None:
+            words = [dict(w) for w in saved["words"]]
+        elif mode == TRANSCRIPTION:
+            # the model's times count from the start of the sound, which can start
+            # slightly later than the picture
+            offset = source.get("audio_offset_sec") or 0.0
+            words = [{"word": w["word"], "start": round(max(0.0, w["start"] + offset), 3),
+                      "end": round(max(0.0, w["end"] + offset), 3), "track": 0,
+                      "original_index": w["index"]} for w in source.get("words", [])]
+        else:
+            words = [{"word": w["word"], "start": w["start"], "end": w["end"], "track": 0,
+                      "spoken_start": w["start"], "spoken_end": w["end"], "sign_id": None}
+                     for w in source.get("words", [])]
+        return {
+            "source": source, "saved": saved, "words": words,
+            "duration": (saved or source).get("duration_sec"),
+            "text_changed": bool(mode == SIGNS and saved is not None and
+                                 saved.get("transcription_changed_at") != source.get("changed_at")),
         }
-        for w in entry.get("words", [])
-    ]
+
+    def save(self, mode: str, vid: str, opened: dict, words: list[dict], done: bool) -> None:
+        now = core.now_iso()
+        saved, out = opened["saved"], []
+        extra = ("original_index",) if mode == TRANSCRIPTION else ("spoken_start", "spoken_end", "sign_id")
+        for w in words:
+            out.append({"index": len(out), "word": w["word"].strip(), "start": round(w["start"], 3),
+                        "end": round(w["end"], 3), "track": w["track"], **{k: w.get(k) for k in extra}})
+        data = {
+            "schema_version": SCHEMA_VERSION,
+            "video_id": vid,
+            "status": "done" if done else "in_progress",
+            "duration_sec": opened["duration"],
+            "full_text": " ".join(w["word"] for w in out),
+            "words": out,
+            "reviewer": getpass.getuser(),
+            "saved_at": now,
+        }
+        if mode == TRANSCRIPTION:
+            # changes only when the words or their times do, so signs made from this
+            # text are not flagged after a save that changed nothing
+            same = saved is not None and plain_words(saved["words"]) == plain_words(out)
+            data["changed_at"] = saved.get("changed_at") if same else now
+        else:
+            # the version of the transcription these signs were checked against
+            checked = done or saved is None
+            data["transcription_changed_at"] = (opened["source"].get("changed_at") if checked
+                                                else saved.get("transcription_changed_at"))
+        core.atomic_write_json(self.path(MODES[mode]["folder"], vid), data)
 
 
 # --------------------------------------------------------------------------- #
@@ -242,8 +365,6 @@ class Timeline(QWidget):
             if r.right() < vis.left() - 5 or r.left() > vis.right() + 5:
                 continue
             base = QColor("#3b6fd8") if w["track"] == 0 else QColor("#2f9e6e")
-            if w.get("low_confidence") and w.get("source") == "asr":
-                base = QColor("#b9772a")
             if i == self.selected:
                 base = base.lighter(135)
             p.setPen(QPen(QColor("#ffffff") if i == self.selected else base.darker(140),
@@ -351,18 +472,98 @@ class HScrollArea(QScrollArea):
 
 
 # --------------------------------------------------------------------------- #
-# Queue page
+# Start page: which mode?
 # --------------------------------------------------------------------------- #
-class QueuePage(QWidget):
-    openRequested = pyqtSignal(str)
-
-    def __init__(self):
+class ModeCard(QPushButton):
+    def __init__(self, mode: str):
         super().__init__()
+        info = MODES[mode]
+        self.setMinimumSize(320, 210)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet(
+            f"QPushButton{{background:#26282c;border:2px solid {info['color']};border-radius:12px}}"
+            f"QPushButton:hover, QPushButton:focus{{background:#303338}}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 20)
+        self.progress = QLabel()
+        for lab, text, style in (
+                (QLabel(), info["title"], "font-size:22px; font-weight:bold"),
+                (QLabel(), info["about"], "font-size:14px; color:#c4c7cc"),
+                (self.progress, "", f"font-size:14px; font-weight:bold; color:{QColor(info['color']).lighter(150).name()}")):
+            lab.setText(text)
+            lab.setWordWrap(True)
+            lab.setStyleSheet(f"background:transparent; {style}")
+            lab.setAttribute(Qt.WA_TransparentForMouseEvents)
+            lay.addWidget(lab)
+            if lab is not self.progress:
+                lay.addSpacing(6)
+        lay.insertStretch(lay.count() - 1)
+
+
+class StartPage(QWidget):
+    modeChosen = pyqtSignal(str)
+
+    def __init__(self, library: Library):
+        super().__init__()
+        self.library = library
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(40, 30, 40, 30)
+        lay.addStretch(2)
+        title = QLabel("What do you want to open?")
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet("font-size:28px; font-weight:bold")
+        lay.addWidget(title)
+        lay.addSpacing(26)
+        row = QHBoxLayout()
+        row.setSpacing(24)
+        row.addStretch(1)
+        self.cards = {}
+        for mode in MODES:
+            card = ModeCard(mode)
+            card.clicked.connect(lambda _c=False, m=mode: self.modeChosen.emit(m))
+            row.addWidget(card, 4)
+            self.cards[mode] = card
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addSpacing(18)
+        note = QLabel("A video opens in the Sign Editor only after its transcription is done.")
+        note.setAlignment(Qt.AlignCenter)
+        note.setStyleSheet("color:#9aa0a6")
+        lay.addWidget(note)
+        lay.addStretch(3)
+
+    def refresh(self):
+        self.library.refresh()
+        for mode, card in self.cards.items():
+            statuses = list(self.library.statuses(mode).values())
+            todo = sum(st in TO_DO for st in statuses)
+            card.progress.setText(f"{statuses.count(DONE)} of {len(statuses)} done   ·   {todo} to do")
+
+
+# --------------------------------------------------------------------------- #
+# List page
+# --------------------------------------------------------------------------- #
+class ListPage(QWidget):
+    openRequested = pyqtSignal(str)
+    changeModeRequested = pyqtSignal()
+
+    def __init__(self, library: Library):
+        super().__init__()
+        self.library = library
+        self.mode = TRANSCRIPTION
+        self.items: dict[str, QTreeWidgetItem] = {}  # video_id -> row
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 20)
-        title = QLabel("Review queue")
-        title.setStyleSheet("font-size:24px; font-weight:bold")
-        lay.addWidget(title)
+
+        head = QHBoxLayout()
+        self.title = QLabel()
+        head.addWidget(self.title, 1)
+        change_mode = QPushButton("⇄ Change mode")
+        change_mode.setMinimumHeight(32)
+        change_mode.clicked.connect(self.changeModeRequested)
+        head.addWidget(change_mode)
+        lay.addLayout(head)
         self.info = QLabel()
         self.info.setStyleSheet("color:#9aa0a6")
         lay.addWidget(self.info)
@@ -386,23 +587,53 @@ class QueuePage(QWidget):
             self.folder_lbls[key] = path_lbl
 
         row = QHBoxLayout()
-        self.search = QLineEdit(placeholderText="Search videos…")
+        self.filters = QButtonGroup(self)
+        self.filter_btns = {}
+        for name in ("All", "To do", "Done"):
+            b = QPushButton(name)
+            b.setCheckable(True)
+            b.setMinimumWidth(90)
+            self.filters.addButton(b)
+            self.filter_btns[name] = b
+            row.addWidget(b)
+        self.filter_btns["All"].setChecked(True)
+        self.filters.buttonClicked.connect(lambda _b: self.apply_filter())
+        self.search = QLineEdit(placeholderText="Search videos or folders…")
         self.search.textChanged.connect(self.apply_filter)
         row.addWidget(self.search, 1)
         refresh = QPushButton("Refresh")
-        refresh.clicked.connect(self.refresh)
+        refresh.clicked.connect(lambda: self.refresh())
         row.addWidget(refresh)
         lay.addLayout(row)
 
-        self.list = QListWidget()
+        self.list = QTreeWidget()
+        self.list.setHeaderLabels(["Status", "Video", "Folder"])
+        self.list.setRootIsDecorated(False)
+        self.list.setUniformRowHeights(True)
         self.list.setStyleSheet("font-family:'Nirmala UI'; font-size:15px")
-        self.list.itemDoubleClicked.connect(lambda it: self.openRequested.emit(it.data(Qt.UserRole)))
+        header = self.list.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Interactive)
+        self.list.setColumnWidth(2, 300)
+        self.list.itemDoubleClicked.connect(lambda it, _c: self.openRequested.emit(it.data(0, Qt.UserRole)))
+        self.list.itemSelectionChanged.connect(self._on_select)
         lay.addWidget(self.list, 1)
 
-        open_btn = QPushButton("Open selected video")
-        open_btn.setMinimumHeight(36)
-        open_btn.clicked.connect(self._open_selected)
-        lay.addWidget(open_btn)
+        self.hint = QLabel()
+        self.hint.setStyleSheet("color:#f0b429; font-size:14px")
+        lay.addWidget(self.hint)
+        self.open_btn = QPushButton("Open selected video")
+        self.open_btn.setMinimumHeight(36)
+        self.open_btn.clicked.connect(self._open_selected)
+        lay.addWidget(self.open_btn)
+
+    def set_mode(self, mode: str):
+        self.mode = mode
+        self.title.setText(MODES[mode]["title"])
+        self.title.setStyleSheet(f"font-size:24px; font-weight:bold; color:{QColor(MODES[mode]['color']).lighter(150).name()}")
+        self.refresh()
 
     def change_folder(self, key: str):
         current = core.VIDEOS_DIR if key == "videos_dir" else core.ANNOTATIONS_DIR
@@ -414,48 +645,133 @@ class QueuePage(QWidget):
         core.save_settings(**{key: path})
         self.refresh()
 
-    def refresh(self):
+    def refresh(self, select: str | None = None):
+        """Read the folders again. Keeps the selected video selected."""
+        select = select or self.selected_id()
         self.folder_lbls["videos_dir"].setText(str(core.VIDEOS_DIR))
         self.folder_lbls["annotations_dir"].setText(str(core.ANNOTATIONS_DIR))
-        main = core.load_main()
-        pend = pending_video_ids()
-        self.info.setText(
-            f"{len(pend)} waiting for review   ·   "
-            f"{len(main.get('audio_annotated', []))} transcribed   ·   "
-            f"{len(main.get('approved', []))} approved   "
-            f"(list = audio_annotated − approved; double-click to open)")
+        self.library.refresh()
+        self.items = {}
+        rows = []
+        for vid, status in self.library.statuses(self.mode).items():
+            folder, _, name = vid.rpartition("/")
+            icon, color = STATUS_LOOK[status]
+            it = QTreeWidgetItem([f"{icon}  {status}", name, folder])
+            it.setData(0, Qt.UserRole, vid)
+            it.setData(0, Qt.UserRole + 1, status)
+            it.setToolTip(1, name)
+            it.setToolTip(2, folder)
+            it.setForeground(0, QBrush(QColor(color)))
+            if status in (LOCKED, NOT_TRANSCRIBED):  # greyed out
+                it.setForeground(1, QBrush(QColor(color)))
+            it.setForeground(2, QBrush(QColor("#6f747a" if status in (LOCKED, NOT_TRANSCRIBED) else "#9aa0a6")))
+            self.items[vid] = it
+            rows.append(it)
+        self.list.blockSignals(True)
         self.list.clear()
-        for vid in pend:
-            it = QListWidgetItem(vid)
-            it.setData(Qt.UserRole, vid)
-            self.list.addItem(it)
-        if self.list.count():
-            self.list.setCurrentRow(0)
+        self.list.addTopLevelItems(rows)
+        self.list.blockSignals(False)
+
+        statuses = [self.status_of(it) for it in rows]
+        parts = [f"{statuses.count(DONE)} of {len(rows)} done"] if rows else ["No videos found in the videos folder"]
+        for status in (IN_PROGRESS, CHECK_AGAIN, LOCKED, NOT_TRANSCRIBED, UNREADABLE):
+            if status in statuses:
+                parts.append(f"{statuses.count(status)} {status[0].lower() + status[1:]}")
+        self.info.setText("   ·   ".join(parts))
+        counts = {"All": len(rows), "To do": sum(st in TO_DO for st in statuses), "Done": statuses.count(DONE)}
+        for name, b in self.filter_btns.items():
+            b.setText(f"{name} ({counts[name]})")
         self.apply_filter()
+        self.select(select)
+
+    @staticmethod
+    def status_of(it: QTreeWidgetItem) -> str:
+        return it.data(0, Qt.UserRole + 1)
+
+    def matches_search(self, vid: str) -> bool:
+        return self.search.text().strip().lower() in vid.lower()
 
     def apply_filter(self):
-        q = self.search.text().strip().lower()
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            it.setHidden(bool(q) and q not in it.text().lower())
+        wanted = next(name for name, b in self.filter_btns.items() if b.isChecked())
+        for vid, it in self.items.items():
+            status = self.status_of(it)
+            shown = wanted == "All" or (status in TO_DO if wanted == "To do" else status == DONE)
+            it.setHidden(not (shown and self.matches_search(vid)))
+        self._on_select()
+
+    def next_to_do(self, after: str) -> str | None:
+        """The next video to do below this one, among those that match the search."""
+        vids = list(self.items)
+        k = vids.index(after) + 1 if after in self.items else 0
+        for vid in vids[k:] + vids[:k]:
+            if vid != after and self.status_of(self.items[vid]) in TO_DO and self.matches_search(vid):
+                return vid
+        return None
+
+    def select(self, vid: str | None):
+        it = self.items.get(vid)
+        if it is None or it.isHidden():
+            it = next((i for i in self.items.values() if not i.isHidden()), None)
+        if it is not None:
+            self.list.setCurrentItem(it)
+            self.list.scrollToItem(it)
+        self._on_select()
+
+    def selected_id(self) -> str | None:
+        it = self.list.currentItem()
+        return it.data(0, Qt.UserRole) if it and it.isSelected() and not it.isHidden() else None
+
+    def _on_select(self):
+        vid = self.selected_id()
+        status = self.status_of(self.items[vid]) if vid else None
+        self.hint.setText(STATUS_HINT.get(status, ""))
+        self.open_btn.setEnabled(vid is not None and status not in (LOCKED, UNREADABLE))
 
     def _open_selected(self):
-        it = self.list.currentItem()
-        if it and not it.isHidden():
-            self.openRequested.emit(it.data(Qt.UserRole))
+        vid = self.selected_id()
+        if vid:
+            self.openRequested.emit(vid)
 
 
 # --------------------------------------------------------------------------- #
 # Editor page
 # --------------------------------------------------------------------------- #
-class EditorPage(QWidget):
-    closed = pyqtSignal(str)  # "next" | "exit" | "cancel"
+class TextBox(QTextEdit):
+    """Read-only text that grows with its content up to a limit, then scrolls."""
 
-    def __init__(self):
+    def __init__(self, max_height: int, style: str):
         super().__init__()
+        self.max_height = max_height
+        self.setReadOnly(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setStyleSheet(style)
+        self.document().setDocumentMargin(6)
+
+    def set_text(self, text: str):
+        if text != self.toPlainText():
+            self.setPlainText(text)
+            self._fit()
+
+    def _fit(self):
+        self.document().setTextWidth(self.viewport().width())
+        self.setFixedHeight(min(self.max_height, int(self.document().size().height()) + 4))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if ev.size().width() != ev.oldSize().width():
+            self._fit()
+
+
+class EditorPage(QWidget):
+    closed = pyqtSignal(str)  # "next" | "list"
+
+    def __init__(self, library: Library):
+        super().__init__()
+        self.library = library
+        self.mode = TRANSCRIPTION
         self.video_id: str | None = None
-        self.entry: dict | None = None
-        self.original_words: list[dict] = []
+        self.opened: dict | None = None
         self.dirty = False
         self._updating = False
         self._stop_at: float | None = None
@@ -470,32 +786,36 @@ class EditorPage(QWidget):
         self.name_lbl = QLabel()
         self.name_lbl.setStyleSheet("color:#9aa0a6; font-family:'Nirmala UI'; font-size:13px")
         left.addWidget(self.name_lbl)
-        self.sentence = QLabel()
-        self.sentence.setWordWrap(True)
-        self.sentence.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.sentence.setStyleSheet(
-            "background:#2b2d31; border-radius:6px; padding:8px 12px; color:#ffffff;"
-            "font-family:'Nirmala UI'; font-size:23px")
-        self.sentence.setToolTip("What the speech model heard (original, never changed)")
+        self.source_lbl = QLabel()
+        self.source_lbl.setStyleSheet("color:#9aa0a6; font-size:12px; font-weight:bold")
+        left.addWidget(self.source_lbl)
+        self.sentence = TextBox(130, "background:#2b2d31; border-radius:6px; color:#ffffff;"
+                                     "font-family:'Nirmala UI'; font-size:23px")
         left.addWidget(self.sentence)
+        self.changed_lbl = QLabel("The transcription changed after these signs were saved. Your signs were kept: "
+                                  "compare them with the text above, then click Done.")
+        self.changed_lbl.setWordWrap(True)
+        self.changed_lbl.setStyleSheet("color:#ff8a50; font-size:14px")
+        left.addWidget(self.changed_lbl)
+        left.addStretch()
         top.addLayout(left, 1)
 
-        btns = QVBoxLayout()
-        self.save_next = QPushButton("Save && Next")
-        self.save_exit = QPushButton("Save && Exit")
-        self.cancel = QPushButton("Cancel")
-        for b, color in ((self.save_next, "#2f9e6e"), (self.save_exit, "#3b6fd8"), (self.cancel, "#5f6368")):
-            b.setMinimumSize(140, 34)
+        btns = QGridLayout()
+        for k, (text, action, color, tip) in enumerate((
+                ("Done && Next", "next", "#2f9e6e", "Mark this video as done and open the next one to do"),
+                ("Done", "done", "#2f9e6e", "Mark this video as done and go back to the list"),
+                ("Save for later", "later", "#3b6fd8", "Save, but keep the video in progress"),
+                ("Cancel", "cancel", "#5f6368", "Go back to the list without saving"))):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setMinimumSize(120, 34)
             b.setStyleSheet(f"QPushButton{{background:{color};color:white;border:none;border-radius:5px;font-weight:bold}}"
                             f"QPushButton:hover{{background:{QColor(color).lighter(115).name()}}}")
-            btns.addWidget(b)
-        btns.addStretch()
+            b.clicked.connect(lambda _c=False, a=action: self._finish(a))
+            btns.addWidget(b, k // 2, k % 2)
+        btns.setRowStretch(2, 1)
         top.addLayout(btns)
         root.addLayout(top)
-
-        self.save_next.clicked.connect(lambda: self._finish("next"))
-        self.save_exit.clicked.connect(lambda: self._finish("exit"))
-        self.cancel.clicked.connect(lambda: self._finish("cancel"))
 
         # ---- video ----
         self.video = QVideoWidget()
@@ -568,12 +888,14 @@ class EditorPage(QWidget):
         labels.setSpacing(0)
         labels.setContentsMargins(0, 0, 6, 0)
         labels.addSpacing(Timeline.RULER_H + Timeline.GAP)
-        for i, n in enumerate(TRACK_NAMES):
-            lab = QLabel(n)
+        self.track_lbls = []
+        for _ in range(2):
+            lab = QLabel()
             lab.setFixedHeight(Timeline.TRACK_H)
             lab.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
             lab.setStyleSheet("color:#9aa0a6")
             labels.addWidget(lab)
+            self.track_lbls.append(lab)
             labels.addSpacing(Timeline.GAP)
         labels.addStretch()
         tl_row.addLayout(labels)
@@ -592,9 +914,7 @@ class EditorPage(QWidget):
         self.timeline.zoomRequested.connect(self._wheel_zoom)
 
         # ---- live edited sentence ----
-        self.edited_lbl = QLabel()
-        self.edited_lbl.setWordWrap(True)
-        self.edited_lbl.setStyleSheet("color:#c8e6c9; font-family:'Nirmala UI'; font-size:16px")
+        self.edited_lbl = TextBox(80, "color:#c8e6c9; font-family:'Nirmala UI'; font-size:16px")
         root.addWidget(self.edited_lbl)
 
         hint = QLabel("Drag a word to move it (also to the other track) · drag its edges to change start/end · "
@@ -610,22 +930,26 @@ class EditorPage(QWidget):
         self._on_select(-1)
 
     # ---- loading / releasing ----
-    def load(self, video_id: str) -> bool:
-        entry, _ = load_entry(video_id)
-        if entry is None:
-            QMessageBox.warning(self, APP_TITLE, f"No annotation found for:\n{video_id}")
+    def load(self, mode: str, video_id: str) -> bool:
+        try:
+            opened = self.library.open(mode, video_id)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP_TITLE, str(e))
             return False
-        self.video_id = video_id
-        self.entry = entry
-        words = words_for_editing(entry)
-        self.original_words = copy.deepcopy(words)
+        self.mode, self.video_id, self.opened = mode, video_id, opened
         self.dirty = False
 
+        info = MODES[mode]
         self.name_lbl.setText(video_id)
-        self.sentence.setText(entry.get("full_text") or "(no speech detected)")
-        self.timeline.set_data(words, float(entry.get("duration_sec") or 1.0))
+        self.source_lbl.setText(info["source_name"])
+        for lab, text in zip(self.track_lbls, info["tracks"]):
+            lab.setText(text)
+        self.sentence.set_text(opened["source"].get("full_text") or "(no speech)")
+        self.changed_lbl.setVisible(opened["text_changed"])
+        self.timeline.set_data(opened["words"], float(opened["duration"] or 1.0))
         self.timeline.set_zoom(120)
         self.scroll.horizontalScrollBar().setValue(0)
+        self._on_select(-1)
         self._refresh_edited()
 
         path = core.VIDEOS_DIR / video_id
@@ -638,9 +962,8 @@ class EditorPage(QWidget):
         self.player.stop()
         self.player.setMedia(QMediaContent())
         self.timeline.set_data([], 1.0)
-        self.entry = None
+        self.opened = None
         self.video_id = None
-        self.original_words = []
         self.dirty = False
         gc.collect()
 
@@ -729,7 +1052,6 @@ class EditorPage(QWidget):
         if i < 0 or self._updating:
             return
         self.timeline.words[i]["word"] = text.strip()
-        self.timeline.words[i]["low_confidence"] = False
         self.dirty = True
         self.timeline.update()
         self._refresh_edited()
@@ -762,7 +1084,7 @@ class EditorPage(QWidget):
             t = max(0.0, end - 0.5)
         self.timeline.words.append({
             "word": "नयाँ", "start": round(t, 3), "end": round(end, 3),
-            "track": 1, "source": "added", "asr_index": None, "low_confidence": False,
+            "track": 1,
         })
         self.dirty = True
         self.timeline.select(len(self.timeline.words) - 1)
@@ -784,47 +1106,12 @@ class EditorPage(QWidget):
 
     def _refresh_edited(self):
         text = " ".join(w["word"] for w in self.corrected_words())
-        self.edited_lbl.setText(f"Edited: {text}" if text else "Edited: (no words)")
+        self.edited_lbl.set_text(f"{MODES[self.mode]['result_name']}: {text or '(no words)'}")
 
     # ---- save ----
-    def save(self) -> bool:
-        vid = self.video_id
-        words = self.corrected_words()
-        out_words = [
-            {"index": k, "word": w["word"].strip(), "start": round(w["start"], 3),
-             "end": round(w["end"], 3), "track": w["track"], "source": w.get("source", "added"),
-             "asr_index": w.get("asr_index")}
-            for k, w in enumerate(words)
-        ]
-        edited = [(w["word"], w["start"], w["end"]) for w in words] != \
-                 [(w["word"], w["start"], w["end"]) for w in
-                  sorted(self.original_words, key=lambda w: (w["start"], w["track"]))]
+    def save(self, done: bool) -> bool:
         try:
-            with core.annotations_lock():
-                entry, ann_path = None, core.annotation_file_for(core.VIDEOS_DIR / vid)
-                data = core.load_json(ann_path, None)
-                for e in (data or {}).get("videos", []):
-                    if e.get("video_id") == vid:
-                        entry = e
-                if entry is None:
-                    raise RuntimeError(f"entry for {vid} disappeared from {ann_path.name}")
-                review = entry.setdefault("review", {})
-                review.update({
-                    "status": "approved",
-                    "edited": edited or bool(review.get("edited")),
-                    "corrected_full_text": " ".join(w["word"] for w in out_words),
-                    "corrected_words": out_words,
-                    "reviewer": getpass.getuser(),
-                    "reviewed_at": core.now_iso(),
-                })
-                review.setdefault("notes", "")
-                data["updated_at"] = core.now_iso()
-                core.atomic_write_json(ann_path, data)
-
-                main = core.load_main()
-                if vid not in main["approved"]:
-                    main["approved"].append(vid)
-                core.save_main(main)
+            self.library.save(self.mode, self.video_id, self.opened, self.corrected_words(), done)
         except Exception as e:
             QMessageBox.critical(self, APP_TITLE, f"Save failed, nothing was changed:\n{e}")
             return False
@@ -832,14 +1119,16 @@ class EditorPage(QWidget):
         return True
 
     def _finish(self, action: str):
+        if self.video_id is None:
+            return
         if action == "cancel":
             if self.dirty and QMessageBox.question(
                     self, APP_TITLE, "Discard your changes to this video?") != QMessageBox.Yes:
                 return
-        elif not self.save():
+        elif not self.save(done=action != "later"):
             return
         self.release()
-        self.closed.emit(action)
+        self.closed.emit("next" if action == "next" else "list")
 
 
 # --------------------------------------------------------------------------- #
@@ -857,32 +1146,57 @@ class MainWindow(QMainWindow):
         self.move(avail.x() + (avail.width() - w) // 2, avail.y() + (avail.height() - h) // 2)
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
-        self.queue = QueuePage()
-        self.editor = EditorPage()
-        self.stack.addWidget(self.queue)
-        self.stack.addWidget(self.editor)
-        self.queue.openRequested.connect(self.open_video)
+        self.library = Library()
+        self.start = StartPage(self.library)
+        self.list = ListPage(self.library)
+        self.editor = EditorPage(self.library)
+        for page in (self.start, self.list, self.editor):
+            self.stack.addWidget(page)
+        self.start.modeChosen.connect(self.show_list)
+        self.list.openRequested.connect(self.open_video)
+        self.list.changeModeRequested.connect(self.show_start)
         self.editor.closed.connect(self.on_editor_closed)
-        self.queue.refresh()
+        self.current: str | None = None  # the video opened last
+        self.show_start()
+
+    def show_start(self):
+        self.setWindowTitle(APP_TITLE)
+        self.start.refresh()
+        self.stack.setCurrentWidget(self.start)
+        self.start.setFocus()  # no card looks chosen until the user picks one
+
+    def show_list(self, mode: str):
+        self.list.set_mode(mode)
+        self.show_list_page()
 
     def open_video(self, vid: str):
-        if self.editor.load(vid):
+        mode = self.list.mode
+        status = self.library.status(mode, vid)  # the files may have changed since the list was read
+        if status in (LOCKED, UNREADABLE):
+            QMessageBox.information(self, APP_TITLE, STATUS_HINT[status])
+            return
+        if status == NOT_TRANSCRIBED and QMessageBox.question(
+                self, APP_TITLE, "This video has not been transcribed yet.\n\n"
+                "Open it anyway and add the words yourself? (For videos without sound.)") != QMessageBox.Yes:
+            return
+        if self.editor.load(mode, vid):
+            self.current = vid
             self.stack.setCurrentWidget(self.editor)
-            self.setWindowTitle(f"{APP_TITLE} — {vid}")
+            self.setWindowTitle(f"{MODES[mode]['title']} — {vid}")
 
     def on_editor_closed(self, action: str):
-        self.setWindowTitle(APP_TITLE)
-        if action == "exit":
-            self.close()
-            return
-        self.queue.refresh()  # re-read main.json from disk: start fresh
-        self.stack.setCurrentWidget(self.queue)
+        self.list.refresh(select=self.current)
+        self.show_list_page()
         if action == "next":
-            pend = pending_video_ids()
-            if pend:
-                QTimer.singleShot(0, lambda: self.open_video(pend[0]))
+            vid = self.list.next_to_do(self.current)
+            if vid:
+                QTimer.singleShot(0, lambda: self.open_video(vid))
             else:
-                QMessageBox.information(self, APP_TITLE, "All transcribed videos are approved. 🎉")
+                QMessageBox.information(self, APP_TITLE, "Nothing left to do in this list. 🎉")
+
+    def show_list_page(self):
+        self.setWindowTitle(f"{APP_TITLE} — {MODES[self.list.mode]['title']}")
+        self.stack.setCurrentWidget(self.list)
 
     def closeEvent(self, ev):
         if self.stack.currentWidget() is self.editor and self.editor.dirty:
@@ -899,9 +1213,11 @@ QPushButton { background:#34373c; border:1px solid #44474d; border-radius:5px; p
 QPushButton:hover { background:#3d4046; }
 QPushButton:disabled { color:#6f747a; background:#2a2c30; }
 QLineEdit, QDoubleSpinBox { background:#2b2d31; border:1px solid #44474d; border-radius:4px; padding:4px; }
-QListWidget { background:#232428; border:1px solid #34373c; }
-QListWidget::item { padding:6px; }
-QListWidget::item:selected { background:#3b6fd8; }
+QPushButton:checked { background:#3b6fd8; border-color:#3b6fd8; }
+QTreeWidget { background:#232428; border:1px solid #34373c; }
+QTreeWidget::item { padding:6px 0px; }
+QTreeWidget::item:selected { background:#33415f; color:#e8eaed; }
+QHeaderView::section { background:#2b2d31; color:#9aa0a6; border:none; padding:6px; }
 QScrollBar:horizontal { height:14px; background:#232428; }
 QScrollBar::handle:horizontal { background:#4a4d53; border-radius:6px; min-width:40px; }
 QScrollBar:vertical { width:14px; background:#232428; }
@@ -918,13 +1234,13 @@ def ensure_folders() -> bool:
             None, APP_TITLE,
             "Select the folder that contains the NSL videos\n"
             "(the folder with Bloomlibrary_videos, YT, Youtube_videos …).\n\n"
-            "It is remembered for next time and can be changed later on the first screen.")
+            "It is remembered for next time and can be changed later above the video list.")
         path = QFileDialog.getExistingDirectory(None, "Select the videos folder", str(core.APP_DIR))
         if not path:
             return False
         core.configure(videos_dir=path)
         core.save_settings(videos_dir=path)
-    core.ANNOTATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    core.make_level_folders()
     return True
 
 

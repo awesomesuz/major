@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Downloads faster-whisper large-v3 into ./models with resume + auto-retry on stalls.
+# Downloads the speech model (~1.8 GB) into ./asr_models with resume + auto-retry on stalls.
 set -u
-DEST="$(dirname "$0")/whisper_models/faster-whisper-large-v3"
-BASE="https://huggingface.co/Systran/faster-whisper-large-v3/resolve/main"
+DEST="$(dirname "$0")/asr_models"
+BASE="https://huggingface.co/ailabpvtltd/sravaani-nepali-english-codemix-asr/resolve/main"
+f="sravaani-ne-en-codemix-12ep.nemo"
 mkdir -p "$DEST"
-for f in config.json preprocessor_config.json tokenizer.json vocabulary.json model.bin; do
+if [ ! -f "$DEST/$f" ]; then
   for attempt in $(seq 1 100); do
     # -C - resumes; speed-limit/time aborts a stalled connection so we can retry
     if curl -L -f -sS -C - --speed-limit 50000 --speed-time 60 -o "$DEST/$f.part" "$BASE/$f"; then
@@ -12,5 +13,5 @@ for f in config.json preprocessor_config.json tokenizer.json vocabulary.json mod
     fi
     echo "retry $f (attempt $attempt, have $(du -m "$DEST/$f.part" 2>/dev/null | cut -f1) MB)"; sleep 3
   done
-done
-[ -f "$DEST/model.bin" ] && echo "MODEL_READY $DEST" || echo "MODEL_FAILED"
+fi
+[ -f "$DEST/$f" ] && echo "MODEL_READY $DEST/$f" || echo "MODEL_FAILED"

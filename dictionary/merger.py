@@ -9,6 +9,10 @@ BASE_DIR = Path(__file__).resolve().parent
 EXTRACTED_DIR = BASE_DIR / "extracted_data"
 FINAL_DIR = BASE_DIR / "final_dictionary"
 
+# Written by modify_dictionary.py, so that nothing is added here a second time:
+MOVED_KEY = "signs_moved_to"      # in a category: the files its signs were moved to
+EARLIER_KEY = "earlier_words"     # in a sign: its main words before they were corrected
+
 
 def normalize_word(value: str) -> str:
     return " ".join(str(value or "").casefold().split())
@@ -31,6 +35,32 @@ def save_json_safely(path: Path, data: dict):
     temporary_path.replace(path)
 
 
+def word_pair(sign: dict) -> tuple[str, str]:
+    """A sign is identified by its English + Nepali pair. The same English word with
+    a different Nepali word (e.g. two "Day" signs) is a different sign."""
+    return normalize_word(sign.get("primary_english", "")), normalize_word(sign.get("primary_nepali", ""))
+
+
+def known_pairs(path: Path, data: dict, checked: set | None = None) -> set[tuple[str, str]]:
+    """The word pairs of every sign that is or was in this category: also the ones that
+    were moved to another category, and the words of a sign before they were corrected."""
+    checked = checked if checked is not None else set()
+    checked.add(path.name)
+    pairs = set()
+    for sign in data["signs"]:
+        pairs.add(word_pair(sign))
+        pairs.update(word_pair(earlier) for earlier in sign.get(EARLIER_KEY) or [])
+    for name in data.get(MOVED_KEY) or []:
+        if name in checked:
+            continue
+        moved_path = path.parent / name
+        if not moved_path.exists():
+            raise ValueError(f"signs were moved from {path.name} to {name}, but that file is missing, "
+                             "so they would be added again.")
+        pairs |= known_pairs(moved_path, load_dictionary(moved_path), checked)
+    return pairs
+
+
 def merge_one_file(source_path: Path, destination_path: Path):
     source_data = load_dictionary(source_path)
 
@@ -42,12 +72,7 @@ def merge_one_file(source_path: Path, destination_path: Path):
     destination_data = load_dictionary(destination_path)
     destination_signs = destination_data["signs"]
 
-    # A sign is identified by its English + Nepali pair. The same English word
-    # with a different Nepali word (e.g. two "Day" signs) is a different sign.
-    existing_pairs = {
-        (normalize_word(sign.get("primary_english", "")), normalize_word(sign.get("primary_nepali", "")))
-        for sign in destination_signs
-    }
+    existing_pairs = known_pairs(destination_path, destination_data)
     try:
         next_number = max((int(s.get("sign_number", 0)) for s in destination_signs), default=0) + 1
     except (TypeError, ValueError):
@@ -56,8 +81,7 @@ def merge_one_file(source_path: Path, destination_path: Path):
     added = 0
     skipped = 0
     for source_sign in source_data["signs"]:
-        english = normalize_word(source_sign.get("primary_english", ""))
-        nepali = normalize_word(source_sign.get("primary_nepali", ""))
+        english, nepali = word_pair(source_sign)
         if not english or not nepali:
             print(f"  WARNING: incomplete sign skipped in {source_path.name}.")
             skipped += 1
